@@ -8,7 +8,8 @@ Two data sources, both of which are structurally durable:
      Labor Certification. A legal filing requirement, so it keeps coming out
      regardless of anyone's business model. Free bulk download, no key.
 
-  2. Public ATS job board APIs (Greenhouse, Lever, Ashby). Served straight from
+  2. Public ATS job board APIs (Greenhouse, Lever, Ashby, Workday, Eightfold) and
+     Amazon's own job search. Served straight from
      the employer with no aggregator in between to abandon it.
 
 Usage:
@@ -28,6 +29,8 @@ Run `python sponsorscan.py <command> --help` for per-command options.
 
 import argparse
 import csv
+import gzip
+import hashlib
 import html
 import json
 import os
@@ -35,8 +38,10 @@ import re
 import sqlite3
 import sys
 import time
-import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 import yaml
@@ -91,7 +96,54 @@ CREATE TABLE IF NOT EXISTS employers (
     lvl1 INTEGER DEFAULT 0,
     lvl2 INTEGER DEFAULT 0,
     lvl3 INTEGER DEFAULT 0,
-    lvl4 INTEGER DEFAULT 0
+    lvl4 INTEGER DEFAULT 0,
+    secondary INTEGER DEFAULT 0,
+    new_hires INTEGER DEFAULT 0,
+    first_fy INTEGER,
+    last_fy  INTEGER,
+    perm_certified INTEGER DEFAULT 0,
+    perm_filed     INTEGER DEFAULT 0
+);
+-- Filings per fiscal quarter, by each row's decision date. DOL has published
+-- both ways: FY2025's quarterly files hold one quarter each, while the FY2026
+-- Q3 file holds October through June. Filing rows by their own quarter means a
+-- file replaces exactly the quarters it contains, so neither kind is counted
+-- twice or lost. `employers` is rebuilt from these as the sum of all quarters.
+-- Quarter (0, 0) holds rows whose decision date was missing.
+CREATE TABLE IF NOT EXISTS lca_quarters (
+    fiscal_year INTEGER,
+    quarter     INTEGER,
+    source      TEXT,
+    loaded_at   TEXT,
+    PRIMARY KEY (fiscal_year, quarter)
+);
+CREATE TABLE IF NOT EXISTS lca_quarter_employers (
+    fiscal_year      INTEGER,
+    quarter          INTEGER,
+    employer_norm    TEXT,
+    employer_display TEXT,
+    certified INTEGER, denied INTEGER, withdrawn INTEGER,
+    titles TEXT,
+    states TEXT,
+    lvl1 INTEGER, lvl2 INTEGER, lvl3 INTEGER, lvl4 INTEGER,
+    secondary INTEGER DEFAULT 0, new_hires INTEGER DEFAULT 0,
+    PRIMARY KEY (fiscal_year, quarter, employer_norm)
+);
+-- Green card (PERM) filings, stored per quarter the same way.
+CREATE TABLE IF NOT EXISTS perm_quarters (
+    fiscal_year INTEGER,
+    quarter     INTEGER,
+    source      TEXT,
+    loaded_at   TEXT,
+    PRIMARY KEY (fiscal_year, quarter)
+);
+CREATE TABLE IF NOT EXISTS perm_quarter_employers (
+    fiscal_year      INTEGER,
+    quarter          INTEGER,
+    employer_norm    TEXT,
+    employer_display TEXT,
+    certified INTEGER, denied INTEGER, withdrawn INTEGER,
+    PRIMARY KEY (fiscal_year, quarter, employer_norm)
 );
 CREATE TABLE IF NOT EXISTS jobs (
     job_key      TEXT PRIMARY KEY,
@@ -103,7 +155,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     url          TEXT,
     posted       TEXT,
     description  TEXT,
-    fetched_at   TEXT
+    fetched_at   TEXT,
+    lca_name     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_norm ON jobs(company_norm);
 CREATE TABLE IF NOT EXISTS fetched_companies (
@@ -133,6 +186,19 @@ def connect():
     for col in ("lvl1", "lvl2", "lvl3", "lvl4"):
         if col not in have:
             con.execute(f"ALTER TABLE employers ADD COLUMN {col} INTEGER DEFAULT 0")
+    for col in ("first_fy", "last_fy", "secondary", "new_hires", "perm_certified",
+                "perm_filed"):
+        if col not in have:
+            con.execute(f"ALTER TABLE employers ADD COLUMN {col} INTEGER")
+    quarter_cols = {r[1] for r in con.execute("PRAGMA table_info(lca_quarter_employers)")}
+    for col in ("secondary", "new_hires"):
+        if col not in quarter_cols:
+            con.execute(f"ALTER TABLE lca_quarter_employers ADD COLUMN {col} "
+                        "INTEGER DEFAULT 0")
+    # The name a board's employer files under at DOL, from `lca_name:` in
+    # companies.yaml, when it differs from the name shown in reports.
+    if "lca_name" not in {r[1] for r in con.execute("PRAGMA table_info(jobs)")}:
+        con.execute("ALTER TABLE jobs ADD COLUMN lca_name TEXT")
     # A Workday guess is a tenant name; the board it resolves to is stored here.
     if "resolved" not in {r[1] for r in con.execute("PRAGMA table_info(probe_cache)")}:
         con.execute("ALTER TABLE probe_cache ADD COLUMN resolved TEXT")
@@ -153,13 +219,116 @@ WANTED = {
     # petitions filed at Level III/IV get better lottery odds, so an employer's
     # typical level directly affects your chances, not just your pay.
     "wage_level": ["PW_WAGE_LEVEL", "PW_WAGE_LEVEL_1"],
+    # Tells which fiscal year and quarter the file covers.
+    "decided": ["DECISION_DATE"],
+    # "Yes" when the worker is placed at another company's site, the mark of
+    # a staffing or consulting firm.
+    "secondary": ["SECONDARY_ENTITY", "SECONDARY_ENTITY_1"],
+    # How many of the filing's workers are new hires rather than extensions.
+    "new_employment": ["NEW_EMPLOYMENT"],
+}
+
+# How much of each employer's title and state lists is kept per quarter.
+_YEAR_TITLES, _YEAR_STATES = 40, 20
+
+
+def _fiscal_quarter(value):
+    """(fiscal_year, quarter) of a decision date, or None when unreadable.
+
+    The federal fiscal year starts on 1 October, so 30 June 2026 is FY2026 Q3.
+    """
+    if isinstance(value, datetime):
+        day = value
+    else:
+        text = str(value or "").strip()[:10]
+        for fmt in ("%Y-%m-%d", "%m/%d/%Y"):
+            try:
+                day = datetime.strptime(text, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return None
+    fiscal_year = day.year + 1 if day.month >= 10 else day.year
+    return fiscal_year, (day.month - 10) % 12 // 3 + 1
+
+
+def _top(counts, n):
+    """The n most frequent entries; ties break alphabetically, so the result
+    does not depend on the order the counts were gathered in."""
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:n])
+
+
+def _rebuild_employers(con):
+    """Rebuild `employers` as the sum of every quarter loaded."""
+    merged = {}
+    for (fy, norm, display, cert, den, wd, titles, states,
+         l1, l2, l3, l4, sec, hires) in con.execute(
+            "SELECT fiscal_year, employer_norm, employer_display, certified, denied, "
+            "withdrawn, titles, states, lvl1, lvl2, lvl3, lvl4, secondary, new_hires "
+            "FROM lca_quarter_employers ORDER BY fiscal_year, quarter"):
+        rec = merged.setdefault(norm, {
+            "display": display, "counts": [0] * 9, "titles": {}, "states": {},
+            "years": []})
+        rec["display"] = display  # the latest year's spelling, read last
+        for i, v in enumerate((cert, den, wd, l1, l2, l3, l4, sec, hires)):
+            rec["counts"][i] += v or 0
+        for field, raw in (("titles", titles), ("states", states)):
+            for k, v in json.loads(raw or "{}").items():
+                rec[field][k] = rec[field].get(k, 0) + v
+        if fy:
+            rec["years"].append(fy)
+
+    # Green card filings. An employer may file these without any LCA in the
+    # quarters loaded, so it gets a row of its own.
+    for norm, display, cert, den, wd in con.execute(
+            "SELECT employer_norm, employer_display, certified, denied, withdrawn "
+            "FROM perm_quarter_employers ORDER BY fiscal_year, quarter"):
+        rec = merged.setdefault(norm, {
+            "display": display, "counts": [0] * 9, "titles": {}, "states": {},
+            "years": []})
+        rec.setdefault("perm", [0, 0])
+        rec["perm"][0] += cert or 0
+        rec["perm"][1] += (cert or 0) + (den or 0) + (wd or 0)
+
+    con.execute("DELETE FROM employers")
+    con.executemany(
+        "INSERT INTO employers (employer_norm, employer_display, certified, denied, "
+        "withdrawn, titles, states, lvl1, lvl2, lvl3, lvl4, secondary, new_hires, "
+        "first_fy, last_fy, perm_certified, perm_filed) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [(norm, rec["display"], *rec["counts"][:3],
+          json.dumps(list(_top(rec["titles"], 12))),
+          json.dumps(list(_top(rec["states"], 8))),
+          *rec["counts"][3:9],
+          min(rec["years"]) if rec["years"] else None,
+          max(rec["years"]) if rec["years"] else None,
+          *rec.get("perm", (0, 0)))
+         for norm, rec in merged.items()])
+    return len(merged)
+
+
+# A PERM (green card) disclosure file. Since FY2024 the employer column is
+# EMP_BUSINESS_NAME; older files used EMPLOYER_NAME, like the LCA files.
+PERM_WANTED = {
+    "employer": ["EMP_BUSINESS_NAME", "EMPLOYER_NAME"],
+    "status": ["CASE_STATUS"],
+    "decided": ["DECISION_DATE"],
 }
 
 
-def _resolve_columns(header):
+def _is_perm(header, src):
+    """True for a PERM file: its own employer column, or an older PERM file
+    that has no LCA visa class and says PERM in its name."""
+    upper = {str(h).strip().upper() for h in header if h is not None}
+    return "EMP_BUSINESS_NAME" in upper or (
+        "VISA_CLASS" not in upper and "PERM" in os.path.basename(src).upper())
+
+
+def _resolve_columns(header, wanted=None):
     idx = {}
     upper = [str(h).strip().upper() if h is not None else "" for h in header]
-    for key, candidates in WANTED.items():
+    for key, candidates in (wanted or WANTED).items():
         for cand in candidates:
             if cand in upper:
                 idx[key] = upper.index(cand)
@@ -221,14 +390,28 @@ def _resolve_latest_lca():
 
 
 def cmd_load_lca(args):
+    prebuilt = getattr(args, "prebuilt", None)
     if args.latest and args.path:
         raise SystemExit(
             "argument --latest: not allowed with an explicit path. "
             "Pass one or the other.")
+    if prebuilt and (args.latest or args.path):
+        raise SystemExit("argument --prebuilt: not allowed with --latest or a path. "
+                         "Pass one of them.")
+    if prebuilt:
+        by_kind, meta = _read_prebuilt(prebuilt)
+        green = f"; green card filings {meta['perm_quarters']}" if meta.get("perm_quarters") else ""
+        print(f"Prebuilt table built {meta.get('built', '?')}, "
+              f"covering {meta.get('quarters', '?')}{green}.")
+        for kind, quarters in by_kind.items():
+            _store_quarters(quarters, f"prebuilt {meta.get('built', '')}".strip(),
+                            args.replace, kind)
+        return
     if not args.latest and not args.path:
         raise SystemExit(
-            "Provide a path to a disclosure file, or pass --latest to resolve "
-            "the newest one from the DOL site.")
+            "Provide a path to a disclosure file, pass --latest to resolve the newest "
+            "one from the DOL site, or pass --prebuilt for the table SponsorScan "
+            "publishes.")
 
     src = _resolve_latest_lca() if args.latest else args.path
     if src.startswith(("http://", "https://")):
@@ -254,16 +437,15 @@ def cmd_load_lca(args):
     if not os.path.exists(src):
         raise SystemExit(f"No such file: {src}")
 
-    con = connect()
-    if args.replace:
-        con.execute("DELETE FROM employers")
-
-    agg = {}
+    agg = {}  # (fiscal_year, quarter) -> employer key -> counts
     rows = _iter_rows(src)
     try:
         header = next(rows)
     except StopIteration:
         raise SystemExit("File is empty.")
+    if _is_perm(header, src):
+        _load_perm(rows, _resolve_columns(header, PERM_WANTED), src, args.replace)
+        return
     idx = _resolve_columns(header)
 
     n = 0
@@ -272,7 +454,7 @@ def cmd_load_lca(args):
         if n % 100_000 == 0:
             print(f"  ...{n:,} rows")
 
-        def get(key):
+        def get(key, row=row):  # bound now: the row is read on this pass only
             i = idx.get(key)
             return row[i] if i is not None and i < len(row) else None
 
@@ -283,10 +465,11 @@ def cmd_load_lca(args):
         if not key:
             continue
 
-        rec = agg.setdefault(key, {
+        quarter = _fiscal_quarter(get("decided")) or (0, 0)
+        rec = agg.setdefault(quarter, {}).setdefault(key, {
             "display": str(emp).strip(), "certified": 0, "denied": 0,
             "withdrawn": 0, "titles": {}, "states": {},
-            "lvl": {1: 0, 2: 0, 3: 0, 4: 0},
+            "lvl": {1: 0, 2: 0, 3: 0, 4: 0}, "secondary": 0, "new_hires": 0,
         })
 
         status = (str(get("status")) or "").strip().upper()
@@ -312,28 +495,222 @@ def cmd_load_lca(args):
                  "1": 1, "2": 2, "3": 3, "4": 4}.get(lvl)
         if lvl_n:
             rec["lvl"][lvl_n] += 1
+        if str(get("secondary") or "").strip().upper() in ("Y", "YES"):
+            rec["secondary"] += 1
+        try:
+            if float(get("new_employment") or 0) > 0:
+                rec["new_hires"] += 1
+        except ValueError:
+            pass
 
-    print(f"Read {n:,} rows, {len(agg):,} distinct employers.")
+    print(f"Read {n:,} rows, {len({k for e in agg.values() for k in e}):,} "
+          f"distinct employers.")
 
-    payload = []
-    for key, rec in agg.items():
-        top_titles = sorted(rec["titles"].items(), key=lambda kv: -kv[1])[:12]
-        top_states = sorted(rec["states"].items(), key=lambda kv: -kv[1])[:8]
-        payload.append((
-            key, rec["display"], rec["certified"], rec["denied"], rec["withdrawn"],
-            json.dumps([t for t, _ in top_titles]),
-            json.dumps([s for s, _ in top_states]),
-            rec["lvl"][1], rec["lvl"][2], rec["lvl"][3], rec["lvl"][4],
-        ))
+    quarters = {
+        fyq: [(key, rec["display"], rec["certified"], rec["denied"], rec["withdrawn"],
+               json.dumps(_top(rec["titles"], _YEAR_TITLES)),
+               json.dumps(_top(rec["states"], _YEAR_STATES)),
+               rec["lvl"][1], rec["lvl"][2], rec["lvl"][3], rec["lvl"][4],
+               rec["secondary"], rec["new_hires"])
+              for key, rec in employers.items()]
+        for fyq, employers in agg.items()}
+    _store_quarters(quarters, os.path.basename(src), args.replace)
 
-    con.executemany(
-        "INSERT OR REPLACE INTO employers "
-        "(employer_norm, employer_display, certified, denied, withdrawn, titles, states, "
-        " lvl1, lvl2, lvl3, lvl4) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?)", payload)
+
+def _load_perm(rows, idx, src, replace):
+    """Read a PERM file per quarter, then store it like an LCA file."""
+    agg = {}  # (fiscal_year, quarter) -> employer key -> counts
+    n = 0
+    for row in rows:
+        n += 1
+        if n % 100_000 == 0:
+            print(f"  ...{n:,} rows")
+
+        def get(key, row=row):  # bound now: the row is read on this pass only
+            i = idx.get(key)
+            return row[i] if i is not None and i < len(row) else None
+
+        emp = get("employer")
+        key = norm_employer(emp) if emp else ""
+        if not key:
+            continue
+        quarter = _fiscal_quarter(get("decided")) or (0, 0)
+        rec = agg.setdefault(quarter, {}).setdefault(
+            key, {"display": str(emp).strip(), "counts": [0, 0, 0]})
+        # "Certified - Expired" is a certification the employer did not take to
+        # the next step in time; it still shows the employer sponsors.
+        status = str(get("status") or "").strip().upper()
+        slot = (0 if status.startswith("CERTIFIED") else
+                1 if status.startswith("DENIED") else
+                2 if status.startswith("WITHDRAWN") else None)
+        if slot is not None:
+            rec["counts"][slot] += 1
+    print(f"Read {n:,} rows of green card (PERM) filings.")
+    quarters = {fyq: [(key, rec["display"], *rec["counts"]) for key, rec in emps.items()]
+                for fyq, emps in agg.items()}
+    _store_quarters(quarters, os.path.basename(src), replace, "perm")
+
+
+# Columns of each kind's per-quarter table, in order: what export-lca writes and
+# load-lca --prebuilt reads back.
+_QUARTER_COLUMNS = ("fiscal_year", "quarter", "employer_norm", "employer_display",
+                    "certified", "denied", "withdrawn", "titles", "states",
+                    "lvl1", "lvl2", "lvl3", "lvl4", "secondary", "new_hires")
+_PERM_COLUMNS = ("fiscal_year", "quarter", "employer_norm", "employer_display",
+                 "certified", "denied", "withdrawn")
+_KIND_COLUMNS = {"lca": _QUARTER_COLUMNS, "perm": _PERM_COLUMNS}
+
+
+def _store_quarters(quarters, source, replace, kind="lca"):
+    """Replace the given quarters of one kind of filing, then rebuild `employers`.
+
+    `kind` is "lca" or "perm". `quarters` maps (fiscal_year, quarter) to rows
+    of that kind's per-quarter table without their first two columns.
+    `replace` clears that kind only. Called only once a whole file has been
+    read and checked, so a failed read leaves the database as it was.
+    """
+    columns = _KIND_COLUMNS[kind]
+    table, loads = f"{kind}_quarter_employers", f"{kind}_quarters"
+    con = connect()
+    loaded = con.execute("SELECT COUNT(*) FROM lca_quarters").fetchone()[0]
+    # Employers loaded before quarters were tracked cannot be combined with others.
+    legacy = not loaded and con.execute("SELECT COUNT(*) FROM employers").fetchone()[0]
+    if legacy and kind == "perm":
+        con.close()
+        raise SystemExit("The LCA data in this database predates multi-year loading, "
+                         "so green card filings cannot be added to it. Load the LCA "
+                         "files again first (or `load-lca --prebuilt --replace`).")
+    if replace or legacy:
+        if legacy and not replace:
+            print("The employer data already loaded predates multi-year loading, so "
+                  "this file replaces it. Load your other files again to combine them.")
+        for name in (table, loads) + (("employers",) if legacy else ()):
+            con.execute(f"DELETE FROM {name}")
+
+    placeholders = ",".join("?" * len(columns))
+    for (fiscal_year, quarter), rows in quarters.items():
+        con.execute(f"DELETE FROM {table} WHERE fiscal_year = ? AND quarter = ?",
+                    (fiscal_year, quarter))
+        con.executemany(
+            f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
+            [(fiscal_year, quarter, *row) for row in rows])
+        con.execute(f"INSERT OR REPLACE INTO {loads} VALUES (?, ?, ?, ?)",
+                    (fiscal_year, quarter, source, time.strftime("%Y-%m-%d %H:%M")))
+    total = _rebuild_employers(con)
+    held = _describe_quarters(con.execute(
+        "SELECT fiscal_year, quarter FROM lca_quarters WHERE fiscal_year > 0"))
+    green = _describe_quarters(con.execute(
+        "SELECT fiscal_year, quarter FROM perm_quarters WHERE fiscal_year > 0"))
     con.commit()
     con.close()
-    print(f"Loaded {len(payload):,} employers into {DB_PATH}")
+    this = _describe_quarters(q for q in quarters if q[0]) or "a file with no decision dates"
+    what = "green card filings for " if kind == "perm" else ""
+    print(f"Loaded {what}{this}. {DB_PATH} now holds {total:,} employers"
+          f"{', from ' + held if held else ''}"
+          f"{'; green card filings from ' + green if green else ''}.")
+
+
+# ----------------------------------------------------------- prebuilt table
+#
+# Loading DOL's files takes a 100-400 MB download per quarter and minutes of
+# parsing, and DOL blocks GitHub's runners. The per-quarter table those files
+# produce is a few MB, so each quarter it is built once with `export-lca` and
+# published as the `lca-latest` release, and `load-lca --prebuilt` reads it in
+# seconds. A pointer file names the data file and its SHA-256, so a truncated
+# or altered download is refused before anything changes.
+
+PREBUILT_LCA_URL = ("https://github.com/sponsorscan/sponsorscan/releases/download/"
+                    "lca-latest/lca.json")
+
+
+def _read_prebuilt(pointer):
+    """(quarters, meta) from a prebuilt table, once its checksum matches."""
+    if pointer.startswith(("http://", "https://")):
+        try:
+            r = requests.get(pointer, headers=UA, timeout=60)
+            r.raise_for_status()
+            meta = r.json()
+            data_url = pointer.rsplit("/", 1)[0] + "/" + meta["file"]
+            d = requests.get(data_url, headers=UA, timeout=300)
+            d.raise_for_status()
+            data = d.content
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            raise SystemExit(f"Could not download the prebuilt table from {pointer}: "
+                             f"{exc}\nNothing was changed. Load a DOL file instead "
+                             "(see `load-lca --help`).") from None
+    else:
+        meta = json.loads(Path(pointer).read_text(encoding="utf-8"))
+        data = Path(pointer).with_name(meta["file"]).read_bytes()
+    if hashlib.sha256(data).hexdigest() != meta.get("sha256"):
+        raise SystemExit("The prebuilt table's checksum does not match its pointer "
+                         f"({pointer}), so the download is incomplete or altered. "
+                         "Nothing was changed. Try again, or load a DOL file instead.")
+    by_kind = {}  # "lca" or "perm" -> (fiscal_year, quarter) -> rows
+    for line in gzip.decompress(data).decode("utf-8").splitlines():
+        row = json.loads(line)
+        kind = row.get("kind", "lca")  # tables built before PERM had no kind
+        if kind == "lca":
+            for field in ("titles", "states"):
+                row[field] = json.dumps(row[field])
+        by_kind.setdefault(kind, {}).setdefault(
+            (row["fiscal_year"], row["quarter"]), []).append(
+            tuple(row[c] for c in _KIND_COLUMNS[kind][2:]))
+    return by_kind, meta
+
+
+def cmd_export_lca(args):
+    """Write the per-quarter table and its pointer, ready to publish."""
+    con = connect()
+    lines = []
+    for kind, columns in _KIND_COLUMNS.items():
+        for row in con.execute(
+                f"SELECT {', '.join(columns)} FROM {kind}_quarter_employers "
+                "ORDER BY fiscal_year, quarter, employer_norm"):
+            record = dict(zip(columns, row), kind=kind)
+            if kind == "lca":
+                for field in ("titles", "states"):
+                    record[field] = json.loads(record[field] or "{}")
+            lines.append(json.dumps(record, sort_keys=True, separators=(",", ":")))
+    held = _describe_quarters(con.execute(
+        "SELECT fiscal_year, quarter FROM lca_quarters WHERE fiscal_year > 0"))
+    green = _describe_quarters(con.execute(
+        "SELECT fiscal_year, quarter FROM perm_quarters WHERE fiscal_year > 0"))
+    employers = con.execute("SELECT COUNT(*) FROM employers").fetchone()[0]
+    con.close()
+    if not lines:
+        raise SystemExit("Nothing to export. Load DOL files with `load-lca` first.")
+    # mtime=0, so the same table always compresses to the same bytes.
+    data = gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), mtime=0)
+    out = Path(args.out)
+    out.write_bytes(data)
+    # Version 2 adds green card (PERM) rows, each tagged with its kind.
+    meta = {"format": "sponsorscan-lca", "version": 2, "file": out.name,
+            "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+            "quarters": held, "perm_quarters": green, "employers": employers,
+            "built": time.strftime("%Y-%m-%d")}
+    pointer = out.with_name("lca.json")
+    pointer.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    print(f"Wrote {out} ({len(data) / 1e6:.1f} MB, {employers:,} employers, {held}) "
+          f"and {pointer}.\nPublish both:  gh release upload lca-latest {out} {pointer} "
+          "--clobber")
+
+
+def _describe_quarters(quarters):
+    """'FY2025 Q4, FY2026 Q1-Q3' for a set of (fiscal_year, quarter)."""
+    by_year = {}
+    for fiscal_year, quarter in quarters:
+        by_year.setdefault(fiscal_year, []).append(quarter)
+    parts = []
+    for fiscal_year in sorted(by_year):
+        qs = sorted(by_year[fiscal_year])
+        contiguous = qs == list(range(qs[0], qs[-1] + 1))
+        if len(qs) == 1:
+            parts.append(f"FY{fiscal_year} Q{qs[0]}")
+        elif contiguous:
+            parts.append(f"FY{fiscal_year} Q{qs[0]}-Q{qs[-1]}")
+        else:
+            parts.append(f"FY{fiscal_year} " + ", ".join(f"Q{q}" for q in qs))
+    return ", ".join(parts)
 
 
 # ------------------------------------------------------------------ fetch-jobs
@@ -428,6 +805,154 @@ def fetch_ashby(slug):
     return out
 
 
+# Amazon, the largest H-1B filer, runs its own job site. One search covers all
+# of Amazon (AWS, Devices, Ring...), so a companies.yaml slug names job
+# categories, as they appear in amazon.jobs URLs, instead of a board. Results
+# carry the full description and qualifications, so no detail requests.
+AMAZON_SEARCH = "https://www.amazon.jobs/en/search.json"
+AMAZON_PAGE = 100       # the API's largest page
+AMAZON_MAX_PAGES = 40   # 4,000 postings, newest first, is weeks of tech hiring
+AMAZON_DELAY = 0.3
+
+
+def _amazon_date(text):
+    """"November  6, 2026" as 2026-11-06; blank when unreadable."""
+    try:
+        return datetime.strptime(" ".join(str(text or "").split()), "%B %d, %Y").strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+def fetch_amazon(slug):
+    """US postings from amazon.jobs in the slug's categories ("all" for every one)."""
+    categories = [c.strip() for c in str(slug or "").split(",") if c.strip()]
+    if categories == ["all"]:
+        categories = []
+    params = [("base_query", ""), ("loc_query", ""), ("sort", "recent"),
+              ("result_limit", str(AMAZON_PAGE)), ("normalized_country_code[]", "USA"),
+              *(("category[]", category) for category in categories)]
+    out, seen = [], set()
+    for page in range(AMAZON_MAX_PAGES):
+        r = requests.get(AMAZON_SEARCH, params=params + [("offset", str(page * AMAZON_PAGE))],
+                         headers=UA, timeout=25)
+        r.raise_for_status()
+        jobs = r.json().get("jobs") or []
+        fresh = 0
+        for j in jobs:
+            key = str(j.get("id_icims") or j.get("id") or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            fresh += 1
+            path = str(j.get("job_path") or "")
+            sections = [html_to_text(j.get("description", "")),
+                        "Basic qualifications\n" + html_to_text(j.get("basic_qualifications", "")),
+                        "Preferred qualifications\n" + html_to_text(j.get("preferred_qualifications", ""))]
+            out.append({
+                "job_key": f"amazon:{key}", "source": "amazon", "title": j.get("title", ""),
+                "location": j.get("normalized_location") or j.get("location") or "",
+                # Only a path on Amazon's own site becomes a link.
+                "url": "https://www.amazon.jobs" + path if path.startswith("/") and not path.startswith("//") else "",
+                "posted": _amazon_date(j.get("posted_date")),
+                "description": "\n\n".join(sections),
+            })
+        if len(jobs) < AMAZON_PAGE or not fresh:  # the last page, or an API ignoring offset
+            break
+        time.sleep(AMAZON_DELAY)
+    return out
+
+
+# Eightfold runs career sites for large employers such as Microsoft. Its search
+# returns 10 postings per request and no description, and its edge refuses
+# bursts ("Please try again later", HTTP 429). So the slug narrows the search
+# (the careers URL, with `domain=` and any number of `query=`), and descriptions
+# are fetched only for titles that are not senior or level II and above, which
+# the report's defaults exclude anyway. Pacing and backoff follow what walks
+# Microsoft's board without stalling.
+EIGHTFOLD_PAGE = 10              # the API's fixed page size
+EIGHTFOLD_MAX_PAGES = 15         # per query: the 150 newest postings
+EIGHTFOLD_DELAY = 0.5
+EIGHTFOLD_BACKOFF = (2, 4, 8, 16, 32)
+_EIGHTFOLD_LEVEL = re.compile(r"\b(?:II|III|IV|V|2|3|4)\b")
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+class EightfoldRefused(RuntimeError):
+    """The site kept answering "slow down" after every backoff."""
+
+
+def _eightfold_get(host, method, params):
+    for wait in (*EIGHTFOLD_BACKOFF, None):
+        r = requests.get(f"https://{host}/api/pcsx/{method}", params=params,
+                         headers={**UA, "Accept": "application/json"}, timeout=25)
+        if r.status_code != 429:
+            r.raise_for_status()
+            return r.json().get("data") or {}
+        if wait is None:
+            break
+        time.sleep(wait)
+    raise EightfoldRefused(f"{host} kept asking to slow down (HTTP 429)")
+
+
+def fetch_eightfold(slug):
+    """US postings from an Eightfold career site, such as Microsoft's."""
+    parts = urlsplit(slug if "://" in slug else "https://" + slug)
+    host = (parts.hostname or "").lower()
+    if not _HOSTNAME.match(host):
+        raise ValueError(f"eightfold slug needs a careers host, such as "
+                         f"apply.careers.microsoft.com/careers?domain=microsoft.com; got {slug!r}")
+    options = parse_qs(parts.query)
+    domain = (options.get("domain") or [host])[0]
+    queries = options.get("query") or [""]
+    positions, seen = [], set()
+    try:
+        for query in queries:
+            for page in range(EIGHTFOLD_MAX_PAGES):
+                rows = _eightfold_get(host, "search", {
+                    "domain": domain, "start": page * EIGHTFOLD_PAGE, "query": query,
+                    "location": "United States", "sort_by": "timestamp"}).get("positions") or []
+                for p in rows:
+                    if p.get("id") not in seen:
+                        seen.add(p.get("id"))
+                        positions.append(p)
+                if len(rows) < EIGHTFOLD_PAGE:
+                    break
+                time.sleep(EIGHTFOLD_DELAY)
+    except EightfoldRefused:
+        if not positions:
+            raise
+    out = []
+    for p in positions:
+        title = p.get("name") or ""
+        if is_senior_title(title) or _EIGHTFOLD_LEVEL.search(title):
+            continue
+        time.sleep(EIGHTFOLD_DELAY)
+        try:
+            details = _eightfold_get(host, "position_details", {
+                "position_id": p["id"], "domain": domain, "hl": "en"})
+        except EightfoldRefused:
+            if out:
+                break  # keep what was read; the next fetch picks up the rest
+            raise
+        public = str(details.get("publicUrl") or "")
+        path = str(p.get("positionUrl") or "")
+        if urlsplit(public).scheme == "https" and (urlsplit(public).hostname or "").lower() == host:
+            url = public
+        elif path.startswith("/") and not path.startswith("//"):
+            url = f"https://{host}{path}"
+        else:
+            url = ""
+        stamp = p.get("postedTs") or p.get("creationTs")
+        out.append({
+            "job_key": f"eightfold:{host}:{p['id']}", "source": "eightfold", "title": title,
+            "location": "; ".join(p.get("locations") or []),
+            "url": url,
+            "posted": datetime.fromtimestamp(int(stamp), timezone.utc).strftime("%Y-%m-%d") if stamp else "",
+            "description": html_to_text(details.get("jobDescription", "")),
+        })
+    return out
+
+
 # Workday hosts most large employers, which are most of the DOL filers. Its list
 # endpoint gives titles and a relative "Posted 3 Days Ago", but no description,
 # and the report needs the description for its disqualifier checks. So the list
@@ -435,8 +960,30 @@ def fetch_ashby(slug):
 WORKDAY_MAX_AGE_DAYS = 2  # "Posted 2 Days Ago" can still be inside a 48-hour report
 WORKDAY_PAGE = 20          # the API rejects anything larger
 WORKDAY_DETAIL_DELAY = 0.1  # per request, per worker
-WORKDAY_WORKERS = 4
+# Workday answers bursts with HTTP 429. Since mid-November 2026 it does so far
+# more often, and one refused page used to fail the whole board. So two workers
+# instead of four, and a refused request waits and tries again: as long as a
+# Retry-After header asks, up to WORKDAY_MAX_WAIT, or else the next step of
+# WORKDAY_BACKOFF. A board that refuses every try still fails, in about 35s.
+WORKDAY_WORKERS = 2
+WORKDAY_BACKOFF = (5, 10, 20)
+WORKDAY_MAX_WAIT = 60
 _WORKDAY_AGE = re.compile(r"posted\s+(today|yesterday|(\d+)\+?\s+days?\s+ago)", re.I)
+
+
+def _workday_json(send):
+    """The JSON from send(), once Workday stops answering 429 or the backoff runs out."""
+    for wait in WORKDAY_BACKOFF:
+        r = send()
+        if r.status_code != 429:
+            break
+        asked = r.headers.get("Retry-After", "").strip()
+        # Retry-After may also be a date; the backoff step stands in for it.
+        time.sleep(min(int(asked), WORKDAY_MAX_WAIT) if asked.isdigit() else wait)
+    else:
+        r = send()  # the last try; a 429 now fails the request
+    r.raise_for_status()
+    return r.json()
 
 
 def workday_age_days(posted_on):
@@ -453,25 +1000,32 @@ def workday_age_days(posted_on):
 
 
 def fetch_workday(slug, max_age_days=WORKDAY_MAX_AGE_DAYS):
-    """slug is 'tenant/wdN/site', e.g. 'adobe/wd5/external_experienced'."""
-    parts = slug.split("/")
+    """slug is 'tenant/wdN/site', e.g. 'adobe/wd5/external_experienced'.
+
+    A big board can be narrowed to the board's own categories by adding them
+    as a query: 'walmart/wd504/WalmartExternal?jobFamilyGroup=<id>', with the
+    ids the board's filters use. Repeat a name for several values.
+    """
+    base, _, query = slug.partition("?")
+    parts = base.split("/")
     if len(parts) != 3:
         raise ValueError(f"workday slug must be tenant/wdN/site, got '{slug}'")
     tenant, wd, site = parts
+    facets = parse_qs(query)
     api = f"https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}"
     headers = {**UA, "Accept": "application/json"}
 
     def list_page(offset):
-        r = requests.post(f"{api}/jobs", headers=headers, timeout=25, json={
-            "appliedFacets": {}, "limit": WORKDAY_PAGE, "offset": offset,
-            "searchText": ""})
-        r.raise_for_status()
+        page = _workday_json(lambda: requests.post(f"{api}/jobs", headers=headers, timeout=25, json={
+            "appliedFacets": facets, "limit": WORKDAY_PAGE, "offset": offset,
+            "searchText": ""}))
         time.sleep(WORKDAY_DETAIL_DELAY)
-        return r.json()
+        return page
 
     def detail(path):
         try:
-            return _get_json(f"{api}{path}").get("jobPostingInfo") or {}
+            return _workday_json(lambda: requests.get(
+                f"{api}{path}", headers=UA, timeout=25)).get("jobPostingInfo") or {}
         except (requests.RequestException, ValueError) as exc:
             return exc
         finally:
@@ -521,69 +1075,8 @@ def fetch_workday(slug, max_age_days=WORKDAY_MAX_AGE_DAYS):
 
 
 FETCHERS = {"greenhouse": fetch_greenhouse, "lever": fetch_lever, "ashby": fetch_ashby,
+            "amazon": fetch_amazon, "eightfold": fetch_eightfold,
             "workday": fetch_workday}
-
-
-# SpeedyApply's college job lists are markdown tables regenerated daily from a
-# private database, so the tables are the only public copy. A row has company,
-# title, location, an apply link and an age in days, but no description, so the
-# report's disqualifier and skill checks see the title alone.
-FEED_SOURCES = {"speedyapply"}
-_FEED_ROW = re.compile(r"^\|(.+)\|\s*(\d+)d\s*\|\s*$")
-_HREF = re.compile(r'href="([^"]+)"')
-_STRONG = re.compile(r"<strong>(.*?)</strong>", re.S)
-
-
-def _feed_url(url):
-    """Lowercased host and path without query or trailing slash, for dedupe."""
-    parts = urllib.parse.urlsplit((url or "").strip())
-    return f"{parts.netloc.lower()}{parts.path.rstrip('/')}"
-
-
-def fetch_speedyapply(slug, today=None):
-    """slug is 'owner/repo/path', e.g. 'speedyapply/2027-SWE-College-Jobs/README.md'."""
-    parts = slug.split("/", 2)
-    if len(parts) != 3:
-        raise ValueError(f"speedyapply slug must be owner/repo/path, got '{slug}'")
-    owner, repo, path = parts
-    r = requests.get(f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{path}",
-                     headers=UA, timeout=25)
-    r.raise_for_status()
-
-    # Ages count from when the tables were generated, which is close enough
-    # to the fetch time for a day-granular posted date.
-    today = today or time.time()
-    out = []
-    for line in r.text.splitlines():
-        m = _FEED_ROW.match(line.strip())
-        if not m:
-            continue
-        cells = [c.strip() for c in m.group(1).split("|")]
-        company = _STRONG.search(cells[0]) if cells else None
-        link = _HREF.search(cells[-1]) if cells else None
-        if len(cells) < 4 or not company or not link:
-            continue
-        url = html.unescape(link.group(1))
-        out.append({
-            "job_key": f"speedyapply:{_feed_url(url)}",
-            "source": "speedyapply",
-            "company": html.unescape(_STRONG.sub(r"\1", company.group(1))).strip(),
-            "title": html.unescape(cells[1]),
-            "location": html.unescape(re.sub(r"(?i)<br\s*/?>", "; ", cells[2])),
-            "url": url,
-            "posted": time.strftime("%Y-%m-%d",
-                                    time.gmtime(today - int(m.group(2)) * 86400)),
-            "description": "",
-        })
-
-    # A list that renders but yields no rows means the table format changed,
-    # which must show up as a failed board rather than a quiet empty one.
-    if not out:
-        raise ValueError(f"no job rows found in {path}; the table format may have changed")
-    return out
-
-
-FEED_FETCHERS = {"speedyapply": fetch_speedyapply}
 
 
 def cmd_fetch_jobs(args):
@@ -595,6 +1088,15 @@ def cmd_fetch_jobs(args):
         con.execute("DELETE FROM jobs")
         con.execute("DELETE FROM fetched_companies")
         con.execute("DELETE FROM fetch_failures")
+    # SpeedyApply feeds were removed: their rows had no posting text, so the
+    # citizenship, clearance, degree and experience checks could not run on
+    # them. Rows a feed stored before go now, even without --replace.
+    con.execute("DELETE FROM jobs WHERE source = 'speedyapply'")
+    con.execute("DELETE FROM fetch_failures WHERE board LIKE 'speedyapply/%'")
+    con.commit()
+    if cfg.get("feeds"):
+        print("  ! companies.yaml has a `feeds:` section. Feeds are no longer "
+              "supported, so it is ignored; you can delete it.\n")
 
     total, failed = 0, []
     for provider, entries in (cfg.get("companies") or {}).items():
@@ -603,9 +1105,11 @@ def cmd_fetch_jobs(args):
             print(f"  ! unknown provider '{provider}', skipping")
             continue
         for entry in entries or []:
+            lca_name = None
             if isinstance(entry, dict):
                 slug = entry.get("slug")
                 display = entry.get("name") or slug
+                lca_name = entry.get("lca_name")
             else:
                 slug, display = entry, entry
             try:
@@ -624,12 +1128,12 @@ def cmd_fetch_jobs(args):
             rows = [(
                 j["job_key"], j["source"], display, norm_employer(display),
                 j["title"], j["location"], j["url"], j["posted"],
-                j["description"][:20000], time.strftime("%Y-%m-%d %H:%M"),
+                j["description"][:20000], time.strftime("%Y-%m-%d %H:%M"), lca_name,
             ) for j in jobs]
             con.executemany(
                 "INSERT OR REPLACE INTO jobs (job_key, source, company, company_norm, "
-                "title, location, url, posted, description, fetched_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+                "title, location, url, posted, description, fetched_at, lca_name) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
             # The report baselines employers it has not tracked before. A board
             # that answered with no postings is tracked all the same, so its
             # first real opening is reported rather than silenced.
@@ -641,49 +1145,6 @@ def cmd_fetch_jobs(args):
             con.commit()
             total += len(rows)
             print(f"  {display:<28} {provider:<11} {len(rows):>4} postings")
-            time.sleep(args.delay)
-
-    # Feeds list many employers each, so they run after the boards: a company
-    # whose own board was fetched keeps the board's copy, which has the
-    # description, and a posting already stored under the same URL is skipped.
-    boards = {r[0] for r in con.execute("SELECT company_norm FROM fetched_companies")}
-    urls = {_feed_url(r[0]) for r in con.execute("SELECT url FROM jobs") if r[0]}
-    for provider, entries in (cfg.get("feeds") or {}).items():
-        fetcher = FEED_FETCHERS.get(provider)
-        if not fetcher:
-            print(f"  ! unknown feed '{provider}', skipping")
-            continue
-        for slug in entries or []:
-            try:
-                jobs = fetcher(slug)
-            except Exception as exc:
-                failed.append(f"{provider}/{slug}: {exc}")
-                con.execute("INSERT OR REPLACE INTO fetch_failures VALUES (?, ?, ?)",
-                            (f"{provider}/{slug}", str(exc)[:200],
-                             time.strftime("%Y-%m-%d %H:%M")))
-                con.commit()
-                continue
-            rows = []
-            for j in jobs:
-                company_norm = norm_employer(j["company"])
-                if company_norm in boards or _feed_url(j["url"]) in urls:
-                    continue
-                urls.add(_feed_url(j["url"]))
-                rows.append((
-                    j["job_key"], j["source"], j["company"], company_norm,
-                    j["title"], j["location"], j["url"], j["posted"],
-                    j["description"], time.strftime("%Y-%m-%d %H:%M"),
-                ))
-            con.executemany(
-                "INSERT OR REPLACE INTO jobs (job_key, source, company, company_norm, "
-                "title, location, url, posted, description, fetched_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
-            con.execute("DELETE FROM fetch_failures WHERE board = ?",
-                        (f"{provider}/{slug}",))
-            con.commit()
-            total += len(rows)
-            print(f"  {slug:<28} {provider:<11} {len(rows):>4} postings "
-                  f"({len(jobs) - len(rows)} already on a fetched board)")
             time.sleep(args.delay)
 
     con.close()
@@ -833,15 +1294,9 @@ def find_workday_board(tenant, name, timeout=12):
     return False, None, 0
 
 
-DEFAULT_ROLES = (
-    "software", "developer", "engineer", "application", "platform", "cloud",
-    "infrastructure", "devops", "site reliability", "quality assurance",
-    "automation", "data scien", "data analyst", "analytics",
-    "business intelligence", "machine learning", "artificial intelligence",
-    "computer", "cyber", "security", "information technology", "technology",
-    "systems", "web", "mobile", "integration", "research", "programmer",
-    "statistician", "analyst",
-)
+DEFAULT_ROLES = ("software", "developer", "engineer", "data scien", "data analyst",
+                 "machine learning", "computer", "research", "programmer",
+                 "statistician", "analyst")
 
 
 def _discover_workday(con, candidates, args):
@@ -970,7 +1425,7 @@ def cmd_discover(args):
     print(f"{len(tasks):,} probes to run "
           f"({len(cache):,} already cached). Ctrl-C is safe, results are saved as they land.")
 
-    found, done, transient = {}, 0, 0
+    done, transient = 0, 0
     if tasks:
         from concurrent.futures import ThreadPoolExecutor, as_completed
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -1024,12 +1479,10 @@ def cmd_discover(args):
             if prev is None or n > prev[2]:
                 by_display[display] = ("workday", board, n, certified)
 
-    existing, feeds = {}, {}
+    existing = {}
     if os.path.exists(args.out):
         with open(args.out, encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh) or {}
-        # Feeds are not boards discover can find, so they survive a rebuild.
-        feeds = cfg.get("feeds") or {}
         if args.merge:
             existing = cfg.get("companies") or {}
 
@@ -1057,8 +1510,6 @@ def cmd_discover(args):
                  "# a guess to land on a DIFFERENT company with a similar name. If a\n"
                  "# company's postings look wrong, delete its line.\n\n")
         out = {"companies": {p: v for p, v in merged.items() if v}}
-        if feeds:
-            out["feeds"] = feeds
         yaml.safe_dump(out, fh, sort_keys=False, default_flow_style=False)
 
     con.close()
@@ -1069,6 +1520,54 @@ def cmd_discover(args):
 
 
 # ---------------------------------------------------------------------- report
+
+# "Only U.S. citizens are eligible", the word order the other citizenship
+# patterns miss.
+ONLY_CITIZENS = r"\bonly\s+(?:u\.?\s?s\.?|united states)\s?(?:citizens?|persons?)\b"
+
+# A restriction stated in the negative is not a restriction: "this position
+# does not require a security clearance", "a clearance is not required".
+_NEGATED_BEFORE = re.compile(
+    r"(?:\b(?:no|not|non|without|never)\b|n't\b)[^.;\n]{0,40}$", re.I)
+_NEGATED_AFTER = re.compile(
+    r"^[^.;\n]{0,25}?\b(?:not|never)\s+(?:be\s+)?(?:required|needed|necessary)\b"
+    r"|^[^.;\n]{0,25}?\bis\s+optional\b", re.I)
+
+
+class Unnegated:
+    """A pattern whose matches stated in the negative are skipped.
+
+    It has the `search` and `pattern` of a compiled pattern, so it sits in the
+    same lists and callers need not know the difference.
+    """
+
+    def __init__(self, pattern):
+        self.pattern = pattern
+        self._regex = re.compile(pattern, re.I)
+
+    def search(self, text):
+        text = text or ""
+        for match in self._regex.finditer(text):
+            before = text[max(0, match.start() - 60):match.start()]
+            after = text[match.end():match.end() + 40]
+            if not (_NEGATED_BEFORE.search(before) or _NEGATED_AFTER.search(after)):
+                return match
+        return None
+
+
+# Clearance and export-control restrictions, shared by every report.
+#
+# A bare mention of export controls is not one: "this role may be subject to
+# U.S. export control laws" is boilerplate at many employers that sponsor,
+# often through an export license. Only a requirement to work with
+# export-controlled material counts here; "must be a U.S. person" is caught by
+# the citizenship patterns.
+CLEARANCE_RES = [
+    Unnegated(r"\bsecurity clearance\b"),
+    Unnegated(r"\bitar\b"),
+    re.compile(r"\b(?:require|requires|required|must)\b[^.;\n]{0,60}"
+               r"\bexport[- ]controlled\b", re.I),
+]
 
 # Phrases that mean you are excluded regardless of anything else. Checked against
 # the posting body. This is the filter that actually matters while on OPT.
@@ -1083,9 +1582,8 @@ DISQUALIFIERS = [
     r"\b(?:not|no|non|unable|without|cannot|can't|won't|unwilling)\b[^.;\n]{0,60}?sponsor",
     r"\bmust be (?:a |an )?(?:u\.?\s?s\.?|united states)\s?(?:citizen|person|national)\b",
     r"\b(?:u\.?\s?s\.?|united states)\s?citizenship (?:is )?required\b",
-    r"\bsecurity clearance\b",
-    r"\bitar\b",
-    r"\bexport control(?:led|s)?\b",
+    r"\b(?:u\.?\s?s\.?|united states)\s?(?:citizens?|persons?)\s+only\b",
+    ONLY_CITIZENS,
 ]
 
 SPONSOR_POSITIVE = [
@@ -1116,7 +1614,7 @@ def is_senior_title(title):
     return bool(SENIOR_TITLE.search(title)) and not EARLY_CAREER_TITLE.search(title)
 
 
-DISQ_RE = [re.compile(p, re.I) for p in DISQUALIFIERS]
+DISQ_RE = [re.compile(p, re.I) for p in DISQUALIFIERS] + CLEARANCE_RES
 POS_RE = [re.compile(p, re.I) for p in SPONSOR_POSITIVE]
 
 
@@ -1142,16 +1640,27 @@ def load_employer_index(con):
 
 
 def match_employer(company_norm, index, keys, cutoff):
-    """Exact key match, then fuzzy fallback."""
-    if company_norm in index:
-        return company_norm, 100
-    if not HAVE_RAPIDFUZZ or not keys or cutoff <= 0:
+    """The DOL employer a board's company name stands for, as (key, score).
+
+    Every name tied for the best score is a candidate, the exact key included,
+    and the one with the most certified LCAs wins. DOL lists stub filers under
+    bare brand names beside the entity that does the company's real filing:
+    "AMAZON" with 2 certified LCAs next to Amazon.com Services LLC with 92,132.
+    Taking the exact key, or the first fuzzy hit in table order, lands on the
+    stub. Where a brand and its legal name share no words (Instacart files as
+    Maplebear), set `lca_name:` in companies.yaml instead.
+    """
+    candidates = [(company_norm, 100)] if company_norm in index else []
+    if HAVE_RAPIDFUZZ and keys and cutoff > 0:
+        candidates += [(key, int(score)) for key, score, _ in rf_process.extract(
+            company_norm, keys, scorer=rf_fuzz.token_set_ratio,
+            score_cutoff=cutoff, limit=None)]
+    if not candidates:
         return None, 0
-    hit = rf_process.extractOne(
-        company_norm, keys, scorer=rf_fuzz.token_set_ratio, score_cutoff=cutoff)
-    if hit:
-        return hit[0], int(hit[1])
-    return None, 0
+    top = max(score for _, score in candidates)
+    best = max((key for key, score in candidates if score == top),
+               key=lambda k: (index[k].get("certified") or 0, k == company_norm, k))
+    return best, top
 
 
 def cmd_report(args):
@@ -1165,9 +1674,9 @@ def cmd_report(args):
     results, dropped = [], 0
 
     for row in con.execute(
-            "SELECT company, company_norm, title, location, url, posted, description, source "
-            "FROM jobs"):
-        company, cnorm, title, location, url, posted, desc, source = row
+            "SELECT company, company_norm, title, location, url, posted, description, source, "
+            "lca_name FROM jobs"):
+        company, cnorm, title, location, url, posted, desc, source, lca_name = row
         blob = f"{title}\n{desc}"
 
         hit = next((p.pattern for p in DISQ_RE if p.search(blob)), None)
@@ -1180,7 +1689,8 @@ def cmd_report(args):
 
         score, why = 0, []
 
-        key, conf = match_employer(cnorm, index, keys, args.fuzzy_cutoff)
+        key, conf = match_employer(norm_employer(lca_name) if lca_name else cnorm,
+                                   index, keys, args.fuzzy_cutoff)
         emp = index.get(key) if key else None
         if emp and emp["certified"] > 0:
             score += 40
@@ -1192,9 +1702,9 @@ def cmd_report(args):
             if emp["senior_share"] is not None and emp["senior_share"] >= 0.5:
                 score += 10
                 why.append(f"{int(emp['senior_share']*100)}% filed at wage level III/IV")
-            if emp["trouble_rate"] is not None and emp["trouble_rate"] >= 0.25:
-                score -= 10
-                why.append(f"{int(emp['trouble_rate']*100)}% denied or withdrawn")
+            # Denied and withdrawn filings are reported in their own column
+            # but never lower the score: see sponsorship_score in
+            # sponsor_daily_report.py for why.
             tl = (title or "").lower()
             if any(any(w in t for w in tl.split() if len(w) > 4) for t in emp["titles"]):
                 score += 15
@@ -1206,7 +1716,7 @@ def cmd_report(args):
             score += 20
             why.append("entry level")
 
-        if locs and any(l in (location or "").lower() for l in locs):
+        if locs and any(loc in (location or "").lower() for loc in locs):
             score += 15
             why.append("location match")
         elif locs and not args.any_location:
@@ -1260,10 +1770,10 @@ def cmd_setup(args):
     except (KeyboardInterrupt, EOFError):
         raise SystemExit("\nCancelled. Nothing was written.")
 
-    print(f"\nWrote {path}")
-    print("\nNext:")
-    print(f"  python sponsorscan.py doctor --profile {path}")
-    print(f"  python sponsor_daily_report.py --profile {path}")
+    from profile_loader import load_profile
+
+    print(f"\nWrote {path}\n")
+    print(onboarding.setup_guide(load_profile(path), path, windows=os.name == "nt"))
 
 
 # ---------------------------------------------------------------------- doctor
@@ -1302,8 +1812,18 @@ def main():
     a.add_argument("--latest", action="store_true",
                    help="Resolve the newest disclosure file from the DOL site "
                         "instead of passing a path")
+    a.add_argument("--prebuilt", nargs="?", const=PREBUILT_LCA_URL, default=None,
+                   metavar="POINTER",
+                   help="Load the employer table SponsorScan publishes each quarter, "
+                        "in seconds instead of minutes (or the lca.json at POINTER)")
     a.add_argument("--replace", action="store_true", help="Clear existing employer rows first")
     a.set_defaults(func=cmd_load_lca)
+
+    x = sub.add_parser("export-lca",
+                       help="Write the loaded LCA data as a prebuilt table, for publishing")
+    x.add_argument("out", nargs="?", default="lca.ndjson.gz",
+                   help="Data file to write; lca.json is written beside it")
+    x.set_defaults(func=cmd_export_lca)
 
     b = sub.add_parser("fetch-jobs", help="Pull live postings from ATS job boards")
     b.add_argument("--companies", default="companies.yaml")
@@ -1319,7 +1839,7 @@ def main():
     d.add_argument("--min-certified", type=int, default=5,
                    help="Skip employers with fewer certified LCAs (default 5)")
     d.add_argument("--roles", default="",
-                   help="Comma-separated title keywords; blank uses a broad CS/technology default set")
+                   help="Comma-separated title keywords; blank uses a tech/data default set")
     d.add_argument("--states", default="",
                    help="Comma-separated 2-letter states; blank means nationwide")
     d.add_argument("--limit", type=int, default=2000, help="Max employers to probe")
@@ -1363,6 +1883,23 @@ def main():
     doc.add_argument("--db", default=None,
                      help="Database to inspect; defaults to SPONSORSCAN_DB or ./sponsorscan.db")
     doc.set_defaults(func=cmd_doctor)
+
+    dashboard = sub.add_parser("dashboard", help="Open your local job and application dashboard")
+    dashboard.add_argument("--profile", default=None,
+                           help="Existing profile; otherwise use the local onboarding screen")
+    dashboard.add_argument("--db", default=None, help="Existing job database")
+    dashboard.add_argument("--companies", default="companies.yaml")
+    dashboard.add_argument("--workspace", default=".sponsorscan-dashboard",
+                           help="Private folder for dashboard profile and application history")
+    dashboard.add_argument("--port", type=int, default=8765)
+    dashboard.add_argument("--no-browser", action="store_true",
+                           help="Print the URL without opening the browser")
+
+    def open_dashboard(args):
+        from local_dashboard import run_dashboard
+        run_dashboard(args)
+
+    dashboard.set_defaults(func=open_dashboard)
 
     args = p.parse_args()
     args.func(args)

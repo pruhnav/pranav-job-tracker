@@ -1,5 +1,8 @@
 requests>=2.31
-google-api-python-client
-google-auth
 PyYAML>=6.0
-openpyxl
+openpyxl>=3.1
+rapidfuzz>=3.0
+
+# The Google Sheets integration is optional and its client libraries are not
+# needed to run any sponsorscan command. Install them only to use
+# scripts/update_google_sheet.py:  pip install -r requirements-sheets.txt

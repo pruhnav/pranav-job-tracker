@@ -1,21 +1,50 @@
 name: Run SponsorScan
 
 on:
-  schedule:
-    # Hourly from 6:00 AM through midnight Pacific during daylight saving time
-    - cron: '0 13-23,0-7 * * *'
   workflow_dispatch:
+  schedule:
+    # Hourly from 6:00 AM through midnight Pacific during daylight saving time.
+    - cron: "0 13-23,0-7 * * *"
 
 permissions:
   contents: write
 
 jobs:
-  run-sponsorscan:
+  report:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      PROFILE_PATH: profiles/pranav.json
+      ALL_MATCHES_CSV: pranav_matches_48h.csv
+      NEW_JOBS_CSV: todays_new_jobs_48h.csv
+      STATE_FILE: .sponsorscan_pranav_state.json
+      REPORT_HOURS: "48"
+      SPONSORSCAN_PROFILE_NAME: "Pranav"
+      # A step's `if:` cannot read secrets, so these record whether the optional
+      # integrations are configured without exposing the values to every step.
+      SHEETS_ENABLED: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON != '' && secrets.GOOGLE_SPREADSHEET_ID != '' }}
+      EMAIL_ENABLED: ${{ secrets.GMAIL_ADDRESS != '' && secrets.GMAIL_APP_PASSWORD != '' && secrets.NOTIFICATION_EMAIL != '' }}
+      TELEGRAM_ENABLED: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # This repository is public, so the profile (name, roles, skills) is kept
+      # in the SPONSORSCAN_PROFILE_JSON secret rather than committed.
+      - name: Write profile from secret
+        env:
+          PROFILE_JSON: ${{ secrets.SPONSORSCAN_PROFILE_JSON }}
+        run: |
+          if [ -z "$PROFILE_JSON" ]; then
+            echo "::error::Set the SPONSORSCAN_PROFILE_JSON secret to the profile's JSON."
+            exit 1
+          fi
+          mkdir -p "$(dirname "$PROFILE_PATH")"
+          printf '%s' "$PROFILE_JSON" > "$PROFILE_PATH"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -28,74 +57,138 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # Citizens and permanent residents need no sponsorship, so their reports
+      # ignore LCA data and the three LCA steps below are skipped.
+      - name: Check whether the profile needs LCA data
+        id: profile
+        run: |
+          python -c "from profile_loader import load_profile, needs_sponsorship; print('lca=' + str(needs_sponsorship(load_profile('$PROFILE_PATH'))).lower())" >> "$GITHUB_OUTPUT"
+
+      # The LCA data changes quarterly, so the cache is keyed by month: the first
+      # run of each month tries a refresh, and the rest reuse it. The older
+      # sponsorscan-db- prefix is kept so an existing cache carries over.
+      - name: Compute LCA cache key
+        id: lca-key
+        run: echo "key=sponsorscan-lca-${{ runner.os }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
       - name: Restore SponsorScan database cache
         id: db-cache
-        uses: actions/cache@v4
+        if: steps.profile.outputs.lca == 'true'
+        uses: actions/cache/restore@v4
         with:
           path: sponsorscan.db
-          key: sponsorscan-db-fy2026-q2-v1
+          key: ${{ steps.lca-key.outputs.key }}
+          restore-keys: |
+            sponsorscan-lca-${{ runner.os }}-
+            sponsorscan-db-${{ runner.os }}-
 
-      - name: Download LCA data
-        if: steps.db-cache.outputs.cache-hit != 'true'
+      - name: Load LCA data
+        id: load-lca
+        if: steps.profile.outputs.lca == 'true' && steps.db-cache.outputs.cache-hit != 'true'
+        # --prebuilt loads the employer table SponsorScan publishes each quarter
+        # as a GitHub release, which the runner can always reach. If that fails,
+        # --latest tries the DOL site, which usually blocks GitHub's runners;
+        # then LCA_FILE_URL (a repository variable pointing at a copy you
+        # downloaded in a browser); then the cached database from an earlier
+        # month. It fails only with no data at all. Nothing is deleted before a
+        # download succeeds, so a failed refresh leaves the cached copy intact.
         env:
-          GH_TOKEN: ${{ github.token }}
+          LCA_FILE_URL: ${{ vars.LCA_FILE_URL }}
+          CACHED_KEY: ${{ steps.db-cache.outputs.cache-matched-key }}
         run: |
-          gh release download lca-fy2026-q2 --dir .
-          echo "Downloaded files:"
-          ls -lah
+          if python sponsorscan.py load-lca --prebuilt --replace; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if python sponsorscan.py load-lca --latest --replace; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$LCA_FILE_URL" ] && python sponsorscan.py load-lca "$LCA_FILE_URL" --replace; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -n "$CACHED_KEY" ]; then
+            echo "::warning::Could not refresh the LCA data. Using the cached copy ($CACHED_KEY)."
+            exit 0
+          fi
+          echo "::error::No LCA data. Neither the prebuilt table nor the DOL site could be reached, and no cached copy exists. Set the LCA_FILE_URL repository variable; see docs/REFERENCE.md."
+          exit 1
 
-      - name: Build LCA database
-        if: steps.db-cache.outputs.cache-hit != 'true'
-        run: |
-          python sponsorscan.py load-lca "LCA_Dislclosure_Data_FY2026_Q2.xlsx" --replace
+      - name: Save SponsorScan database cache
+        if: steps.load-lca.outputs.fresh == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: sponsorscan.db
+          key: ${{ steps.lca-key.outputs.key }}
 
-      - name: Fetch current jobs
+      - name: Fetch current job postings
         run: |
           python sponsorscan.py fetch-jobs --replace
 
-      - name: Generate personalized 48-hour report
+      - name: Generate personalized report
         run: |
           python sponsor_daily_report.py \
-            --hours 48 \
-            --out pranav_matches_48h.csv \
-            --new-out todays_new_jobs_48h.csv \
-            --top 50
+            --profile "$PROFILE_PATH" \
+            --hours "$REPORT_HOURS" \
+            --out "$ALL_MATCHES_CSV" \
+            --new-out "$NEW_JOBS_CSV" \
+            --state "$STATE_FILE"
 
+      # Skipped until both Sheets secrets exist; see docs/GOOGLE_SHEETS_SETUP.md.
       - name: Update Google Sheet
+        if: env.SHEETS_ENABLED == 'true'
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SPREADSHEET_ID: ${{ secrets.GOOGLE_SPREADSHEET_ID }}
+          ALL_MATCHES_SHEET: All Matches ${{ env.REPORT_HOURS }}h
+          NEW_JOBS_SHEET: New Jobs ${{ env.REPORT_HOURS }}h
         run: |
-          python test_google_sheet.py
+          pip install -r requirements-sheets.txt
+          python scripts/update_google_sheet.py
 
+      # Skipped until all three email secrets exist; see docs/EMAIL_SETUP.md.
       - name: Email new job matches
+        if: env.EMAIL_ENABLED == 'true'
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           NOTIFICATION_EMAIL: ${{ secrets.NOTIFICATION_EMAIL }}
+          EMAIL_SUBJECT_PREFIX: SponsorScan
         run: |
-          python send_job_email.py
+          python scripts/send_job_email.py
 
+      # Skipped until both Telegram secrets exist; see docs/TELEGRAM_SETUP.md.
+      - name: Send new job matches to Telegram
+        if: env.TELEGRAM_ENABLED == 'true'
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python scripts/send_telegram.py
 
-      - name: Upload report CSV files
+      - name: Upload report artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: pranav-job-reports
+          name: sponsorscan-reports-${{ github.run_number }}
           path: |
-            pranav_matches_48h.csv
-            todays_new_jobs_48h.csv
+            ${{ env.ALL_MATCHES_CSV }}
+            ${{ env.NEW_JOBS_CSV }}
+          if-no-files-found: error
           retention-days: 14
 
-      - name: Save updated job history
+      - name: Commit updated state
         run: |
+          if git diff --quiet -- "$STATE_FILE"; then
+            echo "State file did not change."
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git add .sponsorscan_pranav_state.json
+          git add "$STATE_FILE"
+          git commit -m "chore: update SponsorScan state"
 
-          if git diff --cached --quiet; then
-            echo "No state changes to commit."
-          else
-            git commit -m "Update SponsorScan job state"
-            git push
-          fi
+          git pull --rebase origin "${GITHUB_REF_NAME}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
