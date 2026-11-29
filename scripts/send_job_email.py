@@ -150,6 +150,27 @@ def load_failures(db_path: Path) -> list[tuple[str, str]]:
         con.close()
 
 
+def failure_hints(failures: list[tuple[str, str]]) -> list[str]:
+    """What the failed boards' errors usually mean, one sentence per kind present.
+
+    A copy of sponsorscan.failure_hints, since the scripts do not import it. A
+    rate limit or a timeout is not a wrong slug, so only a 404 points at one.
+    """
+    errors = [str(error) for _, error in failures]
+    limited = [e for e in errors if "429" in e or "refused" in e]
+    missing = [e for e in errors if "404" in e]
+    hints = []
+    if missing:
+        hints.append("A 404 that repeats run after run means the board moved or its "
+                     "slug in companies.yaml is wrong.")
+    if limited:
+        hints.append("A 429 means the site asked us to slow down. Workday turns away many "
+                     "cloud servers, so its boards may need a fetch from a home connection.")
+    if len(missing) + len(limited) < len(errors):
+        hints.append("Other errors, such as timeouts, are usually temporary and clear on the next run.")
+    return hints
+
+
 def first_present(row: dict[str, str], names: Iterable[str]) -> str:
     for name in names:
         value = row.get(name, "").strip()
@@ -221,10 +242,10 @@ def build_plain_text(
     if failures:
         lines.append(
             f"{len(failures)} job board{'s' if len(failures) != 1 else ''} "
-            "failed to fetch, so their postings are missing. "
-            "A persistent failure usually means a wrong slug in companies.yaml:"
+            "failed to fetch, so their postings are missing:"
         )
         lines.extend(f"  - {board}: {error}" for board, error in failures)
+        lines.extend(failure_hints(failures))
         lines.append("")
 
     lines.extend(
@@ -298,9 +319,9 @@ def build_html(
         )
         failed = (
             f"<p>{len(failures)} job board{'s' if len(failures) != 1 else ''} "
-            "failed to fetch, so their postings are missing. A persistent "
-            "failure usually means a wrong slug in companies.yaml:</p>"
+            "failed to fetch, so their postings are missing:</p>"
             f"<ul>{failed_items}</ul>"
+            + "".join(f"<p>{html.escape(hint)}</p>" for hint in failure_hints(failures))
         )
 
     remaining = len(rows) - MAX_INLINE_JOBS

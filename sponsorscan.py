@@ -968,7 +968,18 @@ WORKDAY_DETAIL_DELAY = 0.1  # per request, per worker
 WORKDAY_WORKERS = 2
 WORKDAY_BACKOFF = (5, 10, 20)
 WORKDAY_MAX_WAIT = 60
+# Workday turns away some networks outright (GitHub's runners since November
+# 2026), and then every board spends its whole backoff failing. One refused board
+# can be that tenant's own limit; this many in a row means the network, so
+# fetch-jobs skips the rest of the Workday boards for the run.
+WORKDAY_REFUSALS_BEFORE_SKIP = 2
 _WORKDAY_AGE = re.compile(r"posted\s+(today|yesterday|(\d+)\+?\s+days?\s+ago)", re.I)
+
+
+def _workday_refused(exc):
+    """Whether a Workday board failed because Workday kept answering 429."""
+    response = getattr(exc, "response", None)
+    return getattr(response, "status_code", None) == 429
 
 
 def _workday_json(send):
@@ -1098,7 +1109,7 @@ def cmd_fetch_jobs(args):
         print("  ! companies.yaml has a `feeds:` section. Feeds are no longer "
               "supported, so it is ignored; you can delete it.\n")
 
-    total, failed = 0, []
+    total, failed, refused_in_a_row, skipped = 0, [], 0, 0
     for provider, entries in (cfg.get("companies") or {}).items():
         fetcher = FETCHERS.get(provider)
         if not fetcher:
@@ -1113,11 +1124,17 @@ def cmd_fetch_jobs(args):
             else:
                 slug, display = entry, entry
             try:
+                if provider == "workday" and refused_in_a_row >= WORKDAY_REFUSALS_BEFORE_SKIP:
+                    skipped += 1
+                    raise RuntimeError("skipped: Workday refused the boards before it, "
+                                       "so this network is likely blocked")
                 if provider == "workday":
                     jobs = fetcher(slug, max_age_days=args.workday_days)
                 else:
                     jobs = fetcher(slug)
             except Exception as exc:
+                if provider == "workday" and _workday_refused(exc):
+                    refused_in_a_row += 1
                 failed.append(f"{provider}/{slug}: {exc}")
                 # Read by the notification email, so a dead board is noticed.
                 con.execute("INSERT OR REPLACE INTO fetch_failures VALUES (?, ?, ?)",
@@ -1125,6 +1142,8 @@ def cmd_fetch_jobs(args):
                              time.strftime("%Y-%m-%d %H:%M")))
                 con.commit()
                 continue
+            if provider == "workday":
+                refused_in_a_row = 0
             rows = [(
                 j["job_key"], j["source"], display, norm_employer(display),
                 j["title"], j["location"], j["url"], j["posted"],
@@ -1149,10 +1168,38 @@ def cmd_fetch_jobs(args):
 
     con.close()
     print(f"\n{total:,} postings stored.")
+    if skipped:
+        print(f"Workday refused {WORKDAY_REFUSALS_BEFORE_SKIP} boards in a row (HTTP 429), "
+              f"so the other {skipped} Workday board(s) were skipped. Workday turns away "
+              "many cloud servers, GitHub's included; a fetch from a home connection reads them.")
     if failed:
-        print(f"{len(failed)} board(s) failed. Usually a wrong slug:")
+        print(f"{len(failed)} board(s) failed:")
         for f in failed:
             print("  -", f)
+        for hint in failure_hints(failed):
+            print(hint)
+
+
+def failure_hints(errors):
+    """What the failed boards' errors usually mean, one sentence per kind present.
+
+    A rate limit or a timeout is not a wrong slug, and saying so sends people
+    editing companies.yaml when the board is fine. scripts/send_job_email.py
+    keeps a copy, since the scripts do not import this module.
+    """
+    errors = [str(e) for e in errors]
+    limited = [e for e in errors if "429" in e or "refused" in e]
+    missing = [e for e in errors if "404" in e]
+    hints = []
+    if missing:
+        hints.append("A 404 that repeats run after run means the board moved or its "
+                     "slug in companies.yaml is wrong.")
+    if limited:
+        hints.append("A 429 means the site asked us to slow down. Workday turns away many "
+                     "cloud servers, so its boards may need a fetch from a home connection.")
+    if len(missing) + len(limited) < len(errors):
+        hints.append("Other errors, such as timeouts, are usually temporary and clear on the next run.")
+    return hints
 
 
 # ------------------------------------------------------------------- discover
