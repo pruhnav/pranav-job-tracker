@@ -42,7 +42,7 @@ companies:
     name: Samsung Semiconductor, Inc.
   - slug: socialfinance
     name: Social Finance, LLC
-  - slug: hubspot
+  - slug: hubspotjobs
     name: HubSpot, Inc.
   - slug: squad
     name: SQUAD SOFTWARE, INC.
@@ -223,8 +223,8 @@ companies:
     name: SPOTIFY USA, INC.
   - slug: softworld
     name: Softworld Technologies LLC
-  - slug: metlife
-    name: MetLife Group, Inc.
+  # MetLife left Lever for its own careers site (metlifecareers.com), which
+  # fetch-jobs cannot read, so it is no longer listed.
   - slug: saviynt
     name: Saviynt, Inc.
   - slug: veeva
@@ -235,8 +235,6 @@ companies:
     name: TriNet USA, Inc.
   - slug: goodleap
     name: GoodLeap, LLC
-  - slug: procept-biorobotics
-    name: PROCEPT BioRobotics
   ashby:
   - slug: openai
     name: OpenAI
@@ -335,6 +333,8 @@ companies:
     name: Cisco Systems
   - slug: netflix/wd108/netflix
     name: Netflix
+  - slug: proceptbiorobotics/wd108/PROCEPT
+    name: PROCEPT BioRobotics
 
 # Curated lists that name many employers each. Each entry is owner/repo/path of
 # a markdown file on GitHub. They have no job descriptions, so their postings
