@@ -223,33 +223,9 @@ companies:
     - {slug: xero, name: Xero, domain: xero.com}
     - {slug: qualified-health-pbc, name: Qualified Health, lca_name: Qualified Health PBC}
 
-  # Large employers, which file most LCAs, post on Workday. Fetching reads
-  # every listing but only opens postings from the last few days; see
-  # --workday-days. discover cannot guess these slugs, so add them by hand.
-  workday:
-    - {slug: nvidia/wd5/NVIDIAExternalCareerSite, name: NVIDIA, domain: nvidia.com}
-    - {slug: adobe/wd5/external_experienced, name: Adobe, domain: adobe.com}
-    - {slug: salesforce/wd12/External_Career_Site, name: Salesforce, domain: salesforce.com}
-    - {slug: intel/wd1/External, name: Intel, domain: intel.com}
-    - {slug: capitalone/wd12/Capital_One, name: Capital One Services, domain: capitalone.com}
-    - {slug: workday/wd5/Workday, name: Workday, domain: workday.com}
-    - {slug: mastercard/wd1/CorporateCareers, name: Mastercard International, domain: mastercard.com,
-       logo: "https://commons.wikimedia.org/wiki/Special:FilePath/Mastercard-logo.svg?width=256"}
-    - {slug: paypal/wd1/jobs, name: PayPal, domain: paypal.com}
-    - {slug: micron/wd1/External, name: Micron Technology, domain: micron.com}
-    - {slug: broadcom/wd1/External_Career, name: Broadcom, domain: broadcom.com}
-    - {slug: autodesk/wd1/Ext, name: Autodesk, domain: autodesk.com}
-    - {slug: hp/wd5/ExternalCareerSite, name: HP, domain: hp.com}
-    # logo: an image address, for sites that turn away anything but a browser.
-    - {slug: cisco/wd5/cisco_careers, name: Cisco Systems, domain: cisco.com,
-       logo: "https://commons.wikimedia.org/wiki/Special:FilePath/Cisco_logo_blue_2016.svg?width=256"}
-    - {slug: netflix/wd108/netflix, name: Netflix, domain: netflix.com}
-    - {slug: proceptbiorobotics/wd108/PROCEPT, name: PROCEPT BioRobotics, domain: procept-biorobotics.com}
-    - {slug: fmr/wd1/FidelityCareers, name: Fidelity Investments, lca_name: Fidelity Technology Group, domain: fidelity.com}
-    # A big board can be narrowed to its own categories, here Technology and
-    # Data Analytics, since most of Walmart's openings are in stores.
-    - {slug: "walmart/wd504/WalmartExternal?jobFamilyGroup=e83ebdbd2a0a01e7e1477a8948e904c6&jobFamilyGroup=e83ebdbd2a0a01af0185848948e94dc6",
-       name: Walmart, lca_name: Wal-Mart Associates, domain: walmart.com}
+  # No Workday boards here: Workday refuses GitHub's servers, so every run
+  # listed them all as failed. A home computer fetches them once a day and
+  # emails their matches separately.
 
   # Amazon, the largest H-1B filer, runs its own job site. One search covers
   # all of Amazon (AWS, Devices, Ring...), so the slug lists job categories as
