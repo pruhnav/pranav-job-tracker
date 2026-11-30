@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-11-30T15:11:40.160635+00:00",
+  "generated_at_utc": "2026-11-30T21:46:21.995595+00:00",
   "seen": {
     "amazon:10610531": "2026-11-30",
     "amazon:10616076": "2026-11-30",
@@ -20,6 +20,7 @@
     "ashby:sierra:9d59c96e-e7f7-43cc-8069-bcdf3798fe2b": "2026-10-09",
     "ashby:sierra:b8666a78-fcb1-47bb-ad07-5edb6cd3ad71": "2026-10-07",
     "ashby:sierra:ddae4a0c-2f6c-4cc3-80aa-da74a0dd667a": "2026-10-07",
+    "ashby:skydio:a48fe41b-030b-4f11-bf25-df7446151854": "2026-11-30",
     "ashby:skydio:ffc665c1-2aa6-4c2f-b04b-93a6fb7b5feb": "2026-10-16",
     "ashby:snowflake:d699971b-0c25-48e4-8733-7e8bd2328536": "2026-11-14",
     "ashby:wayve:f2877f86-31bd-49a7-bf36-52d6e1ff92f2": "2026-11-29",
