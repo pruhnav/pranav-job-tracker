@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-09T02:55:53.285069+00:00",
+  "generated_at_utc": "2026-12-09T19:21:32.301840+00:00",
   "seen": {
     "amazon:10610531": "2026-12-02",
     "amazon:10616076": "2026-11-30",
@@ -15,7 +15,9 @@
     "ashby:fluidstack:2ad45104-0c05-45e9-9d76-3c38b2ea623d": "2026-12-04",
     "ashby:fluidstack:a93d6309-d7d5-4e64-885b-baadf576438f": "2026-12-06",
     "ashby:fluidstack:cfe88c41-c069-49b3-81be-3a7cc9141e58": "2026-12-09",
+    "ashby:illumio:f2b92f0a-eb68-49f4-9b90-9980b688b204": "2026-12-09",
     "ashby:notion:6cc63b00-3a79-4f34-ae85-7b7283ecbf1d": "2026-12-09",
+    "ashby:notion:a44f0b68-2840-4fe6-ab39-72fa3797ece4": "2026-12-09",
     "ashby:notion:f524ef6b-6a8a-4d73-b7ff-eac85bd6c887": "2026-11-05",
     "ashby:openai:1fcff8ac-eb85-47f9-9206-62937dcb1f3b": "2026-12-05",
     "ashby:openai:3b34eb10-25b0-4a97-bd6d-05fc90ad4981": "2026-12-04",
@@ -31,6 +33,7 @@
     "ashby:ramp:f90d32c1-7c10-4161-8913-075e1b423697": "2026-11-20",
     "ashby:sierra:0dfe7805-aa81-4b8c-88e0-f93a7f80ecee": "2026-10-24",
     "ashby:skydio:a48fe41b-030b-4f11-bf25-df7446151854": "2026-12-02",
+    "ashby:skydio:f1ecf164-714c-4f1a-b672-d763f5724c03": "2026-12-09",
     "ashby:skydio:ffc665c1-2aa6-4c2f-b04b-93a6fb7b5feb": "2026-10-16",
     "ashby:snowflake:d699971b-0c25-48e4-8733-7e8bd2328536": "2026-11-14",
     "ashby:wayve:6e64fd52-6f14-4d73-8d8a-0a31d7ad1f31": "2026-12-09",
