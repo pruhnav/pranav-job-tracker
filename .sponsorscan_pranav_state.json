@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-12T01:51:28.213851+00:00",
+  "generated_at_utc": "2026-12-12T17:15:56.511753+00:00",
   "seen": {
     "amazon:10605073": "2026-12-12",
     "amazon:10610531": "2026-12-02",
@@ -130,7 +130,7 @@
     "greenhouse:turing:6276383004": "2026-12-06",
     "greenhouse:twilio:8385593": "2026-11-20",
     "greenhouse:twilio:8419044": "2026-12-03",
-    "greenhouse:twilio:8470849": "2026-12-11",
+    "greenhouse:twilio:8470849": "2026-12-12",
     "greenhouse:uberfreight:5476043008": "2026-12-01",
     "greenhouse:verkada:5283644007": "2026-11-07",
     "greenhouse:waymo:8286842": "2026-10-20",
