@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-13T07:04:44.329667+00:00",
+  "generated_at_utc": "2026-12-14T00:06:24.784759+00:00",
   "seen": {
     "amazon:10605073": "2026-12-12",
     "amazon:10610531": "2026-12-02",
@@ -63,6 +63,7 @@
     "eightfold:apply.careers.microsoft.com:1970393557045558": "2026-12-06",
     "eightfold:apply.careers.microsoft.com:1970393557114913": "2026-12-09",
     "eightfold:apply.careers.microsoft.com:1970393557115217": "2026-12-11",
+    "eightfold:apply.careers.microsoft.com:1970393557136543": "2026-12-14",
     "greenhouse:affirm:8017340003": "2026-10-17",
     "greenhouse:affirm:8181183003": "2026-11-14",
     "greenhouse:affirm:8201469003": "2026-11-22",
@@ -90,7 +91,6 @@
     "greenhouse:imc:5058661101": "2026-12-09",
     "greenhouse:lendingtree:8353498": "2026-11-06",
     "greenhouse:lyft:8896679002": "2026-10-18",
-    "greenhouse:nuro:7702403": "2026-10-14",
     "greenhouse:pinterest:8443043": "2026-12-09",
     "greenhouse:purestorage:8282746": "2026-10-23",
     "greenhouse:purestorage:8442717": "2026-12-09",
