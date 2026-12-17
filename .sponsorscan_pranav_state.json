@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-17T19:16:54.981970+00:00",
+  "generated_at_utc": "2026-12-17T23:50:59.039677+00:00",
   "seen": {
     "amazon:10605073": "2026-12-12",
     "amazon:10610531": "2026-12-02",
@@ -11,6 +11,7 @@
     "amazon:10624863": "2026-12-11",
     "amazon:10625808": "2026-12-12",
     "amazon:10625889": "2026-12-12",
+    "amazon:10629030": "2026-12-17",
     "amazon:10632128": "2026-12-17",
     "ashby:1x:0ac33259-1b12-447c-95a3-d2d0c6b1a996": "2026-11-12",
     "ashby:1x:6d41e7c8-75c3-4f54-8a76-5abbb3569341": "2026-10-25",
@@ -30,6 +31,7 @@
     "ashby:notion:f6181a34-210c-4b75-b7db-97042b76a8da": "2026-12-11",
     "ashby:openai:1fcff8ac-eb85-47f9-9206-62937dcb1f3b": "2026-12-05",
     "ashby:openai:2ff4d4f2-2794-487c-ae9e-2e8119229a99": "2026-12-12",
+    "ashby:openai:3403e819-6b6b-4127-abf2-027d28dcee23": "2026-12-17",
     "ashby:openai:3b34eb10-25b0-4a97-bd6d-05fc90ad4981": "2026-12-04",
     "ashby:openai:402b4466-0318-4e4e-ae0e-16c12dc4d982": "2026-12-12",
     "ashby:openai:445b8437-ce19-4344-8cd8-fafab39dda80": "2026-12-05",
@@ -94,6 +96,7 @@
     "greenhouse:doordashusa:8355717": "2026-11-06",
     "greenhouse:figureai:4736285006": "2026-12-16",
     "greenhouse:formlabs:8447491": "2026-12-10",
+    "greenhouse:gusto:8193619": "2026-12-17",
     "greenhouse:healthverity:5503474008": "2026-12-08",
     "greenhouse:imc:5039502101": "2026-12-03",
     "greenhouse:imc:5058661101": "2026-12-09",
