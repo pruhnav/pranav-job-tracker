@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-21T09:30:47.641527+00:00",
+  "generated_at_utc": "2026-12-21T22:16:42.888094+00:00",
   "seen": {
     "amazon:10508336": "2026-12-20",
     "amazon:10605073": "2026-12-12",
@@ -17,6 +17,9 @@
     "amazon:10633738": "2026-12-20",
     "ashby:1x:0ac33259-1b12-447c-95a3-d2d0c6b1a996": "2026-11-12",
     "ashby:1x:6d41e7c8-75c3-4f54-8a76-5abbb3569341": "2026-10-25",
+    "ashby:baseten:3a416e0e-0ff8-428a-bbac-9b35bdd4c0d2": "2026-12-21",
+    "ashby:baseten:8bff6ef2-72fe-4369-8e40-bfeb5b0ea91f": "2026-12-21",
+    "ashby:baseten:bb927ddf-d648-4c19-b230-9461d137b01a": "2026-12-21",
     "ashby:benchling:6183438d-1ff6-4389-aff9-a0128ff3a407": "2026-11-19",
     "ashby:benchling:7b1ffaaf-2374-4b09-8495-899cc4847862": "2026-11-18",
     "ashby:benchling:baa78673-4c25-4d61-8888-2eac4c63d8c5": "2026-11-19",
