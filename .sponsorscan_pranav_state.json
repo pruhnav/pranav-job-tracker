@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-22T12:58:40.516901+00:00",
+  "generated_at_utc": "2026-12-22T20:33:24.418825+00:00",
   "seen": {
     "amazon:10508336": "2026-12-20",
     "amazon:10605073": "2026-12-12",
@@ -29,6 +29,7 @@
     "ashby:fluidstack:2ad45104-0c05-45e9-9d76-3c38b2ea623d": "2026-12-04",
     "ashby:fluidstack:a93d6309-d7d5-4e64-885b-baadf576438f": "2026-12-06",
     "ashby:fluidstack:cfe88c41-c069-49b3-81be-3a7cc9141e58": "2026-12-09",
+    "ashby:fluidstack:eabc6d0d-c105-469d-8a58-7c05811fece5": "2026-12-22",
     "ashby:illumio:ba0b72bb-87de-4ef1-9e4d-e5f47ff13e9b": "2026-12-12",
     "ashby:illumio:f2b92f0a-eb68-49f4-9b90-9980b688b204": "2026-12-11",
     "ashby:notion:6cc63b00-3a79-4f34-ae85-7b7283ecbf1d": "2026-12-09",
@@ -91,6 +92,7 @@
     "greenhouse:block:5509033008": "2026-12-13",
     "greenhouse:block:5514415008": "2026-12-20",
     "greenhouse:block:5516018008": "2026-12-20",
+    "greenhouse:boomilp:6303431004": "2026-12-22",
     "greenhouse:brex:8936403002": "2026-11-12",
     "greenhouse:cloudflare:8417746": "2026-12-02",
     "greenhouse:cloudflare:8495452": "2026-12-20",
