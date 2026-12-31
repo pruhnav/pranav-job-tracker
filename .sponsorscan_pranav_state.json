@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "generated_at_utc": "2026-12-31T13:27:26.038341+00:00",
+  "generated_at_utc": "2026-12-31T21:03:51.809861+00:00",
   "seen": {
     "amazon:10508336": "2026-12-20",
     "amazon:10605073": "2026-12-12",
@@ -156,6 +156,7 @@
     "greenhouse:verkada:5283644007": "2026-11-07",
     "greenhouse:waymo:8465430": "2026-12-11",
     "greenhouse:waymo:8471762": "2026-12-11",
+    "greenhouse:westernunion:4570433009": "2026-12-31",
     "greenhouse:zscaler:5283494007": "2026-11-22",
     "lever:palantir:e8bfc01c-620c-4b6a-b3f8-cd275228db06": "2026-11-20",
     "lever:pattern:d279e13a-8afd-4a49-a865-62d729a85f78": "2026-12-04",
